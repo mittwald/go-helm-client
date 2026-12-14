@@ -3,6 +3,10 @@ package helmclient
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,6 +19,131 @@ import (
 	"helm.sh/helm/v4/pkg/repo/v1"
 	"k8s.io/client-go/rest"
 )
+
+func TestChartRepositoriesUseEachClientsCache(t *testing.T) {
+	server := newChartRepositoryServer(t)
+	for range 2 {
+		dir := t.TempDir()
+		config := filepath.Join(dir, "repositories.yaml")
+		client := newRepositoryClient(t, dir, config)
+		addChartRepository(t, client, "local", server.URL)
+
+		assertChartRepositories(t, config, map[string]string{"local": server.URL})
+		if _, err := os.Stat(filepath.Join(dir, "repository", "local-index.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		// A duplicate on the same client is ignored, even if the URL changes.
+		addChartRepository(t, client, "local", server.URL+"/missing")
+		assertChartRepositories(t, config, map[string]string{"local": server.URL})
+	}
+}
+
+func TestChartRepositoriesPreserveSharedConfig(t *testing.T) {
+	server := newChartRepositoryServer(t)
+	config := filepath.Join(t.TempDir(), "repositories.yaml")
+	seed := repo.NewFile()
+	seed.Add(&repo.Entry{Name: "existing", URL: server.URL})
+	if err := seed.WriteFile(config, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first := newRepositoryClient(t, t.TempDir(), config)
+	second := newRepositoryClient(t, t.TempDir(), config)
+	addChartRepository(t, first, "first", server.URL)
+	addChartRepository(t, second, "second", server.URL)
+	want := map[string]string{"existing": server.URL, "first": server.URL, "second": server.URL}
+	assertChartRepositories(t, config, want)
+
+	if err := first.UpdateChartRepos(); err != nil {
+		t.Fatal(err)
+	}
+	assertChartRepositories(t, config, want)
+
+	if err := os.Remove(config); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.UpdateChartRepos(); err != nil {
+		t.Fatal(err)
+	}
+	assertChartRepositories(t, config, map[string]string{"first": server.URL})
+}
+
+func TestChartRepositoriesPreserveMalformedConfig(t *testing.T) {
+	server := newChartRepositoryServer(t)
+	dir := t.TempDir()
+	config := filepath.Join(dir, "repositories.yaml")
+	client := newRepositoryClient(t, dir, config)
+	entry := repo.Entry{Name: "local", URL: server.URL}
+
+	for _, malformed := range []string{"repositories: [", "repositories: [null]"} {
+		if err := os.WriteFile(config, []byte(malformed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.AddOrUpdateChartRepo(entry); err == nil {
+			t.Fatalf("expected an error for malformed repository config %q", malformed)
+		}
+		if got, err := os.ReadFile(config); err != nil || string(got) != malformed {
+			t.Fatalf("repository config = %q, err = %v, want %q", got, err, malformed)
+		}
+	}
+
+	// A failed write must not suppress the next attempt to add the same name.
+	if err := os.Remove(config); err != nil {
+		t.Fatal(err)
+	}
+	addChartRepository(t, client, entry.Name, entry.URL)
+	assertChartRepositories(t, config, map[string]string{entry.Name: entry.URL})
+}
+
+func newChartRepositoryServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/index.yaml" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("apiVersion: v1\nentries: {}\n"))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func newRepositoryClient(t *testing.T, dir, config string) Client {
+	t.Helper()
+	client, err := New(&Options{
+		Namespace:        "test",
+		RepositoryConfig: config,
+		RepositoryCache:  filepath.Join(dir, "repository"),
+		RegistryConfig:   filepath.Join(dir, "registry.json"),
+		ContentCache:     filepath.Join(dir, "content"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func addChartRepository(t *testing.T, client Client, name, url string) {
+	t.Helper()
+	if err := client.AddOrUpdateChartRepo(repo.Entry{Name: name, URL: url}); err != nil {
+		t.Fatalf("add repository %q: %v", name, err)
+	}
+}
+
+func assertChartRepositories(t *testing.T, config string, want map[string]string) {
+	t.Helper()
+	cfg, err := repo.LoadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Repositories) != len(want) {
+		t.Fatalf("repositories in %s = %v, want %d entries", config, cfg.Repositories, len(want))
+	}
+	for name, url := range want {
+		if entry := cfg.Get(name); entry == nil || entry.URL != url {
+			t.Errorf("repository %q = %+v, want URL %q", name, entry, url)
+		}
+	}
+}
 
 func ExampleNew() {
 	var outputBuffer bytes.Buffer
