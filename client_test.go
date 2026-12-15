@@ -67,6 +67,28 @@ func TestChartRepositoriesPreserveSharedConfig(t *testing.T) {
 	assertChartRepositories(t, config, map[string]string{"first": server.URL})
 }
 
+func TestChartRepositoriesRejectConflictingSharedName(t *testing.T) {
+	first := newChartRepositoryServer(t)
+	second := newChartRepositoryServer(t)
+	dir := t.TempDir()
+	config := filepath.Join(dir, "repositories.yaml")
+	addChartRepository(t, newRepositoryClient(t, dir, config), "local", first.URL)
+
+	client := newRepositoryClient(t, dir, config)
+	index := filepath.Join(dir, "repository", "local-index.yaml")
+	if err := os.WriteFile(index, []byte("first index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.AddOrUpdateChartRepo(repo.Entry{Name: "local", URL: second.URL}); err == nil {
+		t.Fatal("expected conflicting repository URLs to be rejected")
+	}
+	assertChartRepositories(t, config, map[string]string{"local": first.URL})
+	if got, err := os.ReadFile(index); err != nil || string(got) != "first index" {
+		t.Fatalf("shared index changed: %q, err = %v", got, err)
+	}
+	addChartRepository(t, client, "local", first.URL)
+}
+
 func TestChartRepositoriesPreserveMalformedConfig(t *testing.T) {
 	server := newChartRepositoryServer(t)
 	dir := t.TempDir()

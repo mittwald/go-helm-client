@@ -199,14 +199,7 @@ func (c *HelmClient) AddOrUpdateChartRepo(entry repo.Entry) error {
 	}
 	defer c.storage.Unlock()
 
-	if !registry.IsOCI(entry.URL) {
-		_, err = chartRepo.DownloadIndexFile()
-		if err != nil {
-			return err
-		}
-	}
-
-	if err := c.writeChartRepos(&entry); err != nil {
+	if err := c.writeChartRepos(chartRepo); err != nil {
 		return err
 	}
 	c.storage.Update(&entry)
@@ -233,11 +226,12 @@ func (c *HelmClient) UpdateChartRepos() error {
 		}
 	}
 
-	return c.writeChartRepos()
+	return c.writeChartRepos(nil)
 }
 
-func (c *HelmClient) writeChartRepos(updates ...*repo.Entry) error {
-	// Serialize read-modify-write across clients sharing a configuration.
+func (c *HelmClient) writeChartRepos(update *repo.ChartRepository) error {
+	// Check the alias before replacing its cached index. Configuration paths
+	// can be symlinks, so serialize the entire update across clients.
 	repositoryConfigMu.Lock()
 	defer repositoryConfigMu.Unlock()
 
@@ -249,14 +243,26 @@ func (c *HelmClient) writeChartRepos(updates ...*repo.Entry) error {
 		config.Add(c.storage.Repositories...)
 	case err != nil:
 		return err
-	case len(updates) == 0:
+	case update == nil:
 		// Refreshing existing indexes does not change repository entries.
 		return nil
 	}
 	if slices.Contains(config.Repositories, nil) {
 		return fmt.Errorf("repository configuration %q contains an empty entry", path)
 	}
-	config.Update(updates...)
+	if update != nil {
+		entry := update.Config
+		// Helm names cached indexes by alias. Check before replacing the index.
+		if existing := config.Get(entry.Name); existing != nil && existing.URL != entry.URL {
+			return fmt.Errorf("repository name %q is already configured with a different URL", entry.Name)
+		}
+		if !registry.IsOCI(entry.URL) {
+			if _, err := update.DownloadIndexFile(); err != nil {
+				return err
+			}
+		}
+		config.Update(entry)
+	}
 	return config.WriteFile(path, 0o644)
 }
 
