@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	ci "helm.sh/helm/v4/pkg/chart"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -33,7 +35,12 @@ import (
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 )
 
-var storage = repo.File{}
+var repositoryConfigMu sync.Mutex
+
+type repositoryStorage struct {
+	sync.Mutex
+	repo.File
+}
 
 const (
 	defaultCachePath            = "/tmp/.helmcache"
@@ -119,7 +126,7 @@ func newClient(options *Options, clientGetter genericclioptions.RESTClientGetter
 	return &HelmClient{
 		Settings:     settings,
 		Providers:    getter.All(settings),
-		storage:      &storage,
+		storage:      &repositoryStorage{},
 		ActionConfig: actionConfig,
 		linting:      options.Linting,
 		DebugLog:     debugLog,
@@ -184,29 +191,26 @@ func (c *HelmClient) AddOrUpdateChartRepo(entry repo.Entry) error {
 
 	chartRepo.CachePath = c.Settings.RepositoryCache
 
+	c.storage.Lock()
 	if c.storage.Has(entry.Name) {
+		c.storage.Unlock()
 		c.DebugLog("WARNING: repository name %q already exists", entry.Name)
 		return nil
 	}
+	defer c.storage.Unlock()
 
-	if !registry.IsOCI(entry.URL) {
-		_, err = chartRepo.DownloadIndexFile()
-		if err != nil {
-			return err
-		}
-	}
-
-	c.storage.Update(&entry)
-	err = c.storage.WriteFile(c.Settings.RepositoryConfig, 0o644)
-	if err != nil {
+	if err := c.writeChartRepos(chartRepo); err != nil {
 		return err
 	}
-
+	c.storage.Update(&entry)
 	return nil
 }
 
 // UpdateChartRepos updates the list of chart repositories stored in the client's cache.
 func (c *HelmClient) UpdateChartRepos() error {
+	c.storage.Lock()
+	defer c.storage.Unlock()
+
 	for _, entry := range c.storage.Repositories {
 		chartRepo, err := repo.NewChartRepository(entry, c.Providers)
 		if err != nil {
@@ -220,11 +224,46 @@ func (c *HelmClient) UpdateChartRepos() error {
 				return err
 			}
 		}
-
-		c.storage.Update(entry)
 	}
 
-	return c.storage.WriteFile(c.Settings.RepositoryConfig, 0o644)
+	return c.writeChartRepos(nil)
+}
+
+func (c *HelmClient) writeChartRepos(update *repo.ChartRepository) error {
+	// Check the alias before replacing its cached index. Configuration paths
+	// can be symlinks, so serialize the entire update across clients.
+	repositoryConfigMu.Lock()
+	defer repositoryConfigMu.Unlock()
+
+	path := c.Settings.RepositoryConfig
+	config, err := repo.LoadFile(path)
+	switch {
+	case stderrors.Is(err, os.ErrNotExist):
+		config = &repo.File{}
+		config.Add(c.storage.Repositories...)
+	case err != nil:
+		return err
+	case update == nil:
+		// Refreshing existing indexes does not change repository entries.
+		return nil
+	}
+	if slices.Contains(config.Repositories, nil) {
+		return fmt.Errorf("repository configuration %q contains an empty entry", path)
+	}
+	if update != nil {
+		entry := update.Config
+		// Helm names cached indexes by alias. Check before replacing the index.
+		if existing := config.Get(entry.Name); existing != nil && existing.URL != entry.URL {
+			return fmt.Errorf("repository name %q is already configured with a different URL", entry.Name)
+		}
+		if !registry.IsOCI(entry.URL) {
+			if _, err := update.DownloadIndexFile(); err != nil {
+				return err
+			}
+		}
+		config.Update(entry)
+	}
+	return config.WriteFile(path, 0o644)
 }
 
 // InstallOrUpgradeChart installs or upgrades the provided chart and returns the corresponding release.

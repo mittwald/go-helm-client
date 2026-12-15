@@ -11,7 +11,6 @@ import (
 	"helm.sh/helm/v4/pkg/cli"
 	"helm.sh/helm/v4/pkg/getter"
 	"helm.sh/helm/v4/pkg/postrenderer"
-	"helm.sh/helm/v4/pkg/repo/v1"
 
 	"helm.sh/helm/v4/pkg/chart/common"
 
@@ -82,7 +81,7 @@ type HelmClient struct {
 	// Settings defines the environment settings of a client.
 	Settings  *cli.EnvSettings
 	Providers getter.Providers
-	storage   *repo.File
+	storage   *repositoryStorage
 	// ActionConfig is the helm action configuration.
 	ActionConfig *action.Configuration
 	linting      bool
